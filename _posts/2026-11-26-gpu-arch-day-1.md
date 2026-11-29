@@ -1,15 +1,15 @@
 ---
 layout: post
-title: "一块矩阵，谁在算，数据放在哪？"
-description: "从 Triton 矩阵乘的一块输出入手，看懂 NVIDIA GPU 的线程组织与存储层次。"
+title: "GPU 架构 Day 1–3｜一块矩阵，谁来算，谁来搬？"
+description: "从 Triton 的输出派工追到 GPU 的存储层次：一次 warp load 怎么合并，同一块 B 怎么在 CTA 内外复用。"
 highlight: true
 ---
 
-*Rolling Buffer · GPU 架构 7 天 · Day 1/7 · 11 月 27 日*
+*Rolling Buffer · GPU 架构 7 天 · Day 1–3*
 
 读 Triton 的矩阵乘，第一行 `pid = tl.program_id(0)` 看起来像是在拿某种“线程编号”。可紧接着，代码用这个数字圈出输出矩阵的一整块。一个编号怎么分到这么多元素？更具体一点：`pid=0` 拿到的活，是一个线程干、一个 warp 干，还是一整颗 SM 干？
 
-还有另一个问题：这块矩阵的数据在显存、L2、L1、shared memory 和寄存器里各扮演什么角色？这篇只追一块输出，用它把执行和存储两张地图叠起来。Roofline 可以告诉我们该先怀疑算力还是带宽，但画图前要说清是哪一级的字节：反复从 shared memory 读到的字节，不能直接拿去除以显存带宽。
+还有另一个问题：这块矩阵的数据在显存、L2、L1、shared memory 和寄存器里各扮演什么角色？先用一个小 tile 把执行和存储两张地图叠起来，再把镜头拉近，数清同一块 B 怎么读、谁来复用。Roofline 可以告诉我们该先怀疑算力还是带宽，但画图前要说清是哪一级的字节：反复从 shared memory 读到的字节，不能直接拿去除以显存带宽。
 
 <div markdown="0">
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1220" width="1000" style="display:block;width:100%;height:auto" role="img" aria-labelledby="rb-gpu-arch-title rb-gpu-arch-desc">
@@ -156,11 +156,66 @@ highlight: true
 
 同样叫“片上”，不代表作用一样。**L1 是硬件决定哪些全局内存数据值得暂留；shared memory 是程序显式为某段计算安排的缓冲。** 在 CUDA 所描述的一些 NVIDIA 设计上，二者可以分用同一片物理资源，但使用方式和可见范围仍不同。Tensor Core 则是**计算单元**，不是一种缓存；Blackwell 的某些矩阵乘路径另有 TMEM 存放累加结果，不能拿它概括所有 GPU 或这份 Triton 代码的实际 lowering。[CUDA：GPU 硬件和存储模型](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html) · [NVIDIA：矩阵乘如何复用 shared memory](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-ab) · [Blackwell 特性对照](https://docs.nvidia.com/cutlass/latest/media/docs/pythonDSL/rubin_support.html)
 
-现在对左上角 2×3 输出块只看第一轮 K：它用 **4 个不同的 A 元素、6 个不同的 B 元素**做 **12 次乘加**。复用在算式里已经存在：每个 A 元素参与 3 个输出列，每个 B 元素参与 2 个输出行。实际 kernel 可以用 shared memory 帮 CTA 内线程兑现这种复用；这是数据流选择，不是说看到 Triton 的 `tl.load` 就能断定编译器用了 shared memory。相比之下，下面的派工顺序解决的是**两个不同 CTA** 能不能有机会复用同一块 `B`，所以讨论的是 L2。
+拿左上角那块 2×3 输出的第一轮 K 来算：**4 个不同的 A 元素和 6 个不同的 B 元素，参与 12 次乘加。** 同一个 B 元素会给两个输出行用，但算式不会替我们决定怎么搬。接下来把示意的输出列扩大到 32，让一个 warp 的每条 lane 正好对应一列，专门观察这份 B 的读法。
 
-这也解释了之前的 `L1::no_allocate`：如果结果写完后主要交给别的执行单元消费，写入方可以请求别为这次写入新占本地 L1。写入的地址和值没变，shared memory 也没动。这个提示不等于绕过 L2，更不等于另一颗 SM 已经可以安全读取；后者还要看同步协议。[PTX：store 的缓存提示](https://docs.nvidia.com/cuda/parallel-thread-execution/index.html#data-movement-and-conversion-instructions-st) · [vLLM 写回和完成通知源码](https://github.com/vllm-project/vllm/blob/b3bad87eb137c6d2fedda152ff2d3e3df3a32952/vllm/model_executor/kernels/linear/cute_dsl/gemm_rs_ar.py#L709-L771)
+## 同一行 B，32 个 lane 怎么读？
 
-## 动一个变量：给 program 换张派工表
+换成一个便于数地址的小例子：A 是 2×4、B 是 4×32、C 是 2×32，都是 FP32。一个 CTA（线程块）里有两个 warp，每个 warp 负责 C 的一行，每个 lane 算一个输出列。对固定的 `k`，lane `n` 读 `B[k,n]`。先固定这个分工，只换 B 的物理布局：
+
+- **按行紧密存放**：`B[k,n]` 的字节偏移是 `4 × (32k + n)`。同一个 warp 的 32 个 lane 每隔 4 B 取一个值，整行 128 B 覆盖 4 个 32 B sector。
+- **按列紧密存放**：字节偏移是 `4 × (k + 4n)`。逻辑形状与值不变，但同一个 warp 每隔 16 B 取一个值，整行覆盖 16 个 sector，实际用到的仍是 128 B 数据。
+
+这里假设起始地址 32 B 对齐，所有 lane 发出一次标量 FP32 load。**4 和 16 是一次请求涉及的 sector 数，不是显存读取次数。** 按列时，接下来读另一行还可能用到刚才覆盖的 sector；同一块紧密存放的 B 一共只有 16 个不同 sector。这个例子沿用了 [Triton notebook 的 stride 对照](https://github.com/blueyo0/Triton-Practice-Notebook/blob/fcb50a3d5bb150049aaa5c376dac120036a30db2/examples/3.matmul.py#L55-L73) 的思路，但没有假定编译器会照这份 lane 分工生成指令。[CUDA 对合并访问的说明](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory)
+
+## 读整齐以后，哪几次 load 还可以省？
+
+现在固定 B 的按行布局。直接读时，两个 warp 各发四次 global load，读的是相同四行。另一种安排是先合作把 B 放进 **shared memory**：这是程序显式分配的片上空间，本例里同一 CTA 的两个 warp 都能访问。它们各搬两行，再各自从 shared memory 读完整的四行。
+
+```text
+直接读    global B ── 4 行 ──► warp 0 ──► C[0, :]
+                  └── 4 行 ──► warp 1 ──► C[1, :]
+
+先暂存    warp 0 搬 B[0:2, :] ┐
+          warp 1 搬 B[2:4, :] ┴─► shared B (512 B)
+                                   │ 等整个 CTA 写完
+                                   ├── 4 行 ──► warp 0
+                                   └── 4 行 ──► warp 1
+```
+
+相比直接读，单次 global load 仍覆盖 4 个 sector，但调用次数从 8 次降到 4 次。warp 0 会读 warp 1 写入的行，只同步各自的 warp 不够；用诸如 CUDA `__syncthreads()` 的块级屏障，让两边都写完再读。注意 **global 是地址空间，不等于每次都去 HBM（显存）**：直接读的重复请求可能命中硬件管理的 L1/L2。先暂存会减少这部分 global load，但也会增加共享内存的读写、同步和每块的片上空间占用。
+
+## 用地址把两笔账算出来
+
+这个 CPU 小实验只枚举 B 的 global 读取地址，不模拟 GPU。第一组对第二组，只换 stride；第二组对第三组，固定 stride，只换两个 warp 的读取分工。
+
+```python
+def count_sectors(stride_k, stride_n, rows):
+    requests = [
+        {4 * (k * stride_k + n * stride_n) // 32 for n in range(32)}
+        for k in rows
+    ]
+    return len(requests), sum(map(len, requests)), len(set().union(*requests))
+
+for name, sk, sn, rows in [
+    ("column-major, direct", 1, 4, list(range(4)) * 2),
+    ("row-major, direct",   32, 1, list(range(4)) * 2),
+    ("row-major, staged",   32, 1, list(range(4))),
+]:
+    print(name, count_sectors(sk, sn, rows))
+```
+
+| B 的读法 | Global warp load 次数 | Sector 数（逐次相加） | 不同 sector 数 |
+| --- | ---: | ---: | ---: |
+| 按列，直接读 | 8 | 128 | 16 |
+| 按行，直接读 | 8 | 32 | 16 |
+| 按行，先暂存 | 4 | 16 | 16 |
+
+三组算的是同一块 B。第一步省的是**一次 load 里把值从各处凑齐的成本**；第二步省的是**两个 warp 各自重读对方已经搬过的行**。计数没包含 shared memory 的请求，也没预测 L1/L2 的命中率。
+
+## 跨 CTA 的复用，为什么看 L2？
+
+shared memory 解决的是同一个 CTA 内的合作。回到开头的 5×6 输出：如果两个不同的 CTA 都要读 B，有没有办法让它们更可能读到还没被换掉的数据？
+
 
 很自然的写法是让编号先扫完第一行的两个 tile，再扫第二行。但 notebook 里的 grouped ordering 会在一小组行块中，先让前两个 program 拿同一列的输出：`pid=0 → (0,0)`，`pid=1 → (1,0)`。这两个 program 需要不同的 `A` 行块，却在每轮 K 上读同一块 `B`。这样排是为了创造复用 L2 的机会；编号相邻不保证硬件也把它们排在一起，更不能从这张表推出命中率。[Triton 官方矩阵乘教程](https://triton-lang.org/main/getting-started/tutorials/03-matrix-multiplication.html#l2-cache-optimizations)
 
@@ -211,4 +266,8 @@ grouped [(0, 0), (1, 0)] [0, 0]
 
 最后一列是两个 program 读的 `B` 列块起点。同样的 30 个输出元素，一种安排让这两个编号分别读两块，另一种让它们有机会复用同一块。这个小实验只验证**分工和潜在复用**，不模拟 SM 调度，也不测 GPU 时间。
 
-读到 CuTe DSL 时，还是这两层：先问整个输出 tile 分给谁，再看 tile 内的线程与矩阵乘加指令怎么协作。下一篇把视角缩到**一个 warp 的一次读入**：32 个线程各读一个数，为什么地址挨在一起和隔着步长会有不同成本？
+## 真跑起来，怎么看是不是赚了？
+
+[NVIDIA 的 CUDA GEMM 示例](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-ab) 有个对应的对照：在 V100 上，先只暂存 A，再加上 B 的块内复用，作者报告有效带宽从 **144.4 到 195.5 GB/s**。这是官方示例按工作量和时间算出的有效带宽，不是实测 HBM 带宽，也不是上面这个 2-warp 小例子的成绩。
+
+如果在自己的 kernel 里做对照，先固定输入布局和输出，再改 B 的读取分工。用 [Nsight Compute](https://docs.nvidia.com/nsight-compute/ProfilingGuide/#memory-workload-analysis) 分别看 global load 的 sector、DRAM 读量和 kernel 时间：前者少了、DRAM 不动，可能是直接读就命中了缓存；两者都少了、时间却没缩短，再回去看共享访存、同步开销和能同时驻留的线程块数。下一站就顺着这块 B 往下走：已经放进 shared memory 的数据，一条 Tensor Core 指令究竟取走多少？
