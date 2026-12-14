@@ -1,0 +1,11 @@
+{%- assign note = include.note -%}
+{%- assign annotated_date = site.data.note_dates[note.url] -%}
+{%- if annotated_date.date -%}
+  <time datetime="{{ annotated_date.date | escape }}">{{ annotated_date.label | escape }} {{ annotated_date.date | escape }}</time>
+  {%- if include.show_publication %}<span aria-hidden="true"> · </span>{% endif -%}
+{%- endif -%}
+{%- if include.show_publication -%}
+  <time class="dt-published" datetime="{{ note.date | date_to_xmlschema }}" itemprop="datePublished">{% if annotated_date.date %}发布 {% endif %}{{ note.date | date: '%Y-%m-%d' }}</time>
+{%- elsif annotated_date.date == nil -%}
+  <time datetime="{{ note.date | date_to_xmlschema }}">{{ note.date | date: '%Y-%m-%d' }}</time>
+{%- endif -%}
